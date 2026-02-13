@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import sys
 from typing import Any, Literal
 import requests
 import geopandas as gpd
@@ -10,11 +11,37 @@ from shapely import box
 from tqdm import tqdm
 from pathlib import Path
 import logging
+import pandas as pd
 import argparse
 
 DEFAULT_CHUNK_SIZE: int = 1024 * 1024  # 1Mb default chunk size
 
 POSSIBLE_TARGETS = Literal["th", "mv"]
+
+def load_all_pq_files(p: str| Path, deduplicate: bool = True, date_col: str | None = None):
+
+    input_path = Path(p)
+    parquet_files = list(input_path.glob("*.parquet"))
+
+    # Load all parquet files
+    gdfs = [gpd.read_parquet(p) for p in parquet_files]
+    combined = gpd.GeoDataFrame(
+        pd.concat(gdfs, ignore_index=True),
+        crs=gdfs[0].crs
+    )
+
+    if deduplicate:
+
+        combined["geometry"] = combined.geometry.normalize()
+
+        # Deduplicate full rows
+        combined = combined.drop_duplicates()
+    
+    if date_col:
+
+        combined[date_col] = pd.to_datetime(combined[date_col])
+    
+    return combined
 
 
 def get_bbox_grid(gdf: gpd.GeoDataFrame, max_extend: int | float, target_crs: CRS) -> gpd.GeoDataFrame:
@@ -168,6 +195,86 @@ def get_multi_selection(ids: list[str], data_type: str = "op"):
     return resp.json()
 
 
+
+
+def prepare_single_dl_url(row, target: POSSIBLE_TARGETS) -> str | None:
+
+    match target.lower():
+        case "th":
+
+            id = row.gid
+            query_params = {
+                "type": "op",
+                "id": id,
+            }
+
+            base_url = (
+                "https://geoportal.geoportal-th.de/gaialight-th/_apps/dladownload/download.php"
+            )
+        case "mv":
+            # The base address of the service
+
+            id = row.kachel_nr
+
+            fname = f'dop20rgbi_{id}_2_mv.tif'
+            base_url = "https://www.geodaten-mv.de/dienste/dop20_download"
+
+            # The specific query parameters as a dictionary
+            query_params = {
+                "index": "0",
+                "dataset": "f94d17fa-b29b-41f7-a4b8-6e10f1aae38e",
+                "file": fname
+            }
+        case _:
+            raise NotImplementedError(f"No impl for case {target}")
+
+    req = requests.Request('GET', base_url, params=query_params)
+
+    return req.prepare().url
+        
+
+def generate_filename_from_row(row, target: POSSIBLE_TARGETS) -> str:
+
+    match target.lower():
+        case "th":
+            bounds_str = "-".join(map(lambda x: str(int(x)), row.geometry.bounds))
+            date_str = row.datum.strftime('%Y-%m-%d')
+            id = row.gid
+
+            fileext = ".zip"
+
+        case "mv":
+            # The base address of the service
+
+            id = row.kachel_nr
+
+            bounds_str = "-".join(map(lambda x: str(int(x)), row.geometry.bounds))
+            date_str = row.aktualitaet.strftime('%Y-%m-%d')
+
+            fileext = ".tif"
+        case _:
+            raise NotImplementedError(f"No impl for case {target}")
+    
+
+    return f'{id}_{bounds_str}_{date_str}{fileext}'
+
+
+def gdf_to_aria2_entries(gdf: gpd.GeoDataFrame, target: POSSIBLE_TARGETS):
+
+    for row in gdf.itertuples():
+
+        dl_url = prepare_single_dl_url(row, target)
+
+        if dl_url is None:
+            print(f"ERROR creating dl url for row {row}", file=sys.stderr)
+            continue
+
+        yield "\n".join(
+            [dl_url, f'\tout={generate_filename_from_row(row, target)}']
+        )
+
+
+        
 def single_dl(
     id: str,
     dl_dir: Path,
@@ -268,7 +375,8 @@ def download_and_append_files(
             tqdm.write(f"Error for bbox {bbox.bounds}: {e}")
 
 
-def parse_args() -> tuple[str, Path]:
+
+def parse_args() -> tuple[str, Path, bool]:
     parser = argparse.ArgumentParser(description="Download GeoPortal data for a given target.")
     
     _ = parser.add_argument(
@@ -281,16 +389,24 @@ def parse_args() -> tuple[str, Path]:
     _ = parser.add_argument(
         "--path",
         type=Path,
-        required=True
+        required=True,
+        help="Local directory path"
     )
+
+    # Adding the boolean flag
+    _ = parser.add_argument(
+        "--asaria",
+        action="store_true",
+        help="Enable ASARIA mode (default: False)"
+    )
+
     args = parser.parse_args()
 
     target = str(args.target)
-
     path = Path(args.path)
+    asaria = bool(args.asaria)
 
-    
-    return (target, path)
+    return (target, path, asaria)
 
 
 def main():
@@ -303,10 +419,31 @@ def main():
 
     # bbox mv
 
-    target, target_path = parse_args()
+    target, target_path, asaria = parse_args()
+
+    if asaria:
+        p = Path(target_path)
 
 
-    download_and_append_files(target, output_gpkg=target_path)
+        date_col = "aktualitaet" if target.lower() == "mv" else "datum"
+
+        if not p.exists():
+            raise RuntimeError(f"P does not exist!")
+        
+        if p.is_dir():
+            gdf = load_all_pq_files(p, deduplicate=True, date_col=date_col)
+        else:
+            gdf = gpd.read_file(p)
+            gdf[date_col] = pd.to_datetime(gdf[date_col])
+        
+        for entry in gdf_to_aria2_entries(gdf=gdf, target=target):
+
+            print(entry)
+
+    else:
+
+
+        download_and_append_files(target, output_gpkg=target_path)
 
 
     # gdf = gpd.read_file("testresponse.json")

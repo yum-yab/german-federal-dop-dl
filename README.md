@@ -29,7 +29,7 @@ pip install -r requirements.txt
 First part is to access the IDs if the tiles, which can then be downloaded using tools build for that purpose, like [aria2](https://aria2.github.io/).
 Reason for this is easy reproducability.
 
-For this just run 
+For this just run (supported targets are `mv` for Mecklenburg-Vorpommern and `th` for Thüringen):
 
 ```bash
 uv run python main.py --target ${TARGET_ID} --path ${TARGET_PATH}
@@ -44,4 +44,10 @@ Results are saved in the target dir path as parquet.
 
 **Step 3:**
 
-**TODO**: Transform GeoDataFrames into download lists
+For downloading I implemented an export function that makes it able to be processed by aria2 dowloader. Simply run 
+
+```bash
+uv run python main.py --target ${TARGET_ID} --path ${TARGET_PATH} --asaria > target_dl_dump.txt
+```
+
+and then run aria in your preferred config.
